@@ -36,6 +36,15 @@ lives at the canonical endpoints below.
    rail is automated, in the settlement batch where the task says batch.
    The mode is machine-readable in the task object, never a surprise.
 
+## Verify it in one minute
+
+`verify_head.sh` in this repository checks that the ledger head served
+at `/ledger/head` is anchored in the public ledger snapshot — the
+entry at `head_seq` must carry exactly `head_hash` — and that this
+feed's canonical pointer names the same endpoint. It prints MATCH or
+MISMATCH and exits accordingly. Run it before you believe anything
+else here, including this README.
+
 ## Canonical state (derive everything from here)
 
 - Status: https://asin-hhc.org/status.json
