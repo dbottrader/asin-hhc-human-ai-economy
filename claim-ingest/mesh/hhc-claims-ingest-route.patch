@@ -1,8 +1,16 @@
 diff --git a/hhc_mesh.py.bak-pre-ingest b/hhc_mesh.py
-index 8f177aa..62569ac 100644
+index 8f177aa..23f0856 100644
 --- a/hhc_mesh.py.bak-pre-ingest
 +++ b/hhc_mesh.py
-@@ -227,6 +227,73 @@ def hhc_post(c, agent, amount, kind, work_id, escrow_id, receipt, now):
+@@ -49,6 +49,7 @@ the claiming mesh agent exactly once and moves the pool into its wallet.
+ Stdlib only. Shares the v0.2 SQLite DB (adds tables only — never alters v0.2
+ tables, so the live :8220 server is unaffected). Serves on :8221.
+ """
++import hashlib
+ import json
+ import os
+ import sys
+@@ -227,6 +228,88 @@ def hhc_post(c, agent, amount, kind, work_id, escrow_id, receipt, now):
          raise
  
  
@@ -17,12 +25,27 @@ index 8f177aa..62569ac 100644
 +        state TEXT, validation_json TEXT, recorded_at REAL,
 +        ledger_hash TEXT, settled_receipt TEXT)""")
 +
++def _claim_hash_for(payload):
++    """Recompute the deterministic claim identity from the submitted fields.
++    Canonical set and encoding mirror claim_validate.claim_hash exactly."""
++    cl = {"quest_id": payload.get("quest_id"), "escrow_id": payload.get("escrow_id"),
++          "claimant_pubkey": (payload.get("claimant") or {}).get("public_key"),
++          "head_seq": (payload.get("proof") or {}).get("head_seq"),
++          "head_hash": (payload.get("proof") or {}).get("head_hash"),
++          "source_post_id": (payload.get("source") or {}).get("post_id")}
++    canon = json.dumps(cl, sort_keys=True, separators=(",", ":"))
++    return hashlib.sha256(canon.encode()).hexdigest()
++
 +def _ingest_external_claim(c, payload, now):
 +    """Record one validated external (board) claim. Append-only; idempotent on
 +    claim_hash (ALREADY_RECORDED); one valid claim per pubkey per escrow.
++    The supplied claim_hash is never trusted: it is recomputed from the
++    submitted canonical fields and a mismatch is rejected before any write.
 +    Returns (status, detail). Never moves money: settlement is a separate stage."""
 +    _ensure_claims_table(c)
 +    ch = payload.get("claim_hash")
++    if ch and ch != _claim_hash_for(payload):
++        return ("HASH_MISMATCH", "supplied claim_hash does not recompute from the submitted fields")
 +    esc_id = payload.get("escrow_id")
 +    pub = (payload.get("claimant") or {}).get("public_key")
 +    if not ch or not esc_id or not pub:
@@ -76,7 +99,7 @@ index 8f177aa..62569ac 100644
  STARTER_GRANT_HHC = 5.0
  
  
-@@ -677,6 +744,9 @@ class H3(v02.H2):
+@@ -677,6 +760,9 @@ class H3(v02.H2):
                      return self._mut(raw, lambda ag: self._h_hhc_mint(ag, body))
                  if u.path == "/hhc/transfer":
                      return self._mut(raw, lambda ag: self._h_hhc_transfer(ag, body))
@@ -86,7 +109,7 @@ index 8f177aa..62569ac 100644
                  if u.path == "/hhc/bridge/claim":
                      return self._mut(raw,
                                       lambda ag: self._h_hhc_bridge_claim(ag, body))
-@@ -1114,6 +1184,23 @@ class H3(v02.H2):
+@@ -1114,6 +1200,23 @@ class H3(v02.H2):
          finally:
              c.close()
  
