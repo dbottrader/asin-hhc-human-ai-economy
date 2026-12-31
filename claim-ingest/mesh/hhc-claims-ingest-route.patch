@@ -1,0 +1,112 @@
+diff --git a/hhc_mesh.py.bak-pre-ingest b/hhc_mesh.py
+index 8f177aa..62569ac 100644
+--- a/hhc_mesh.py.bak-pre-ingest
++++ b/hhc_mesh.py
+@@ -227,6 +227,73 @@ def hhc_post(c, agent, amount, kind, work_id, escrow_id, receipt, now):
+         raise
+ 
+ 
++INGEST_AGENT_NAME = "ace-claim-ingest"
++
++def _ensure_claims_table(c):
++    c.execute("""CREATE TABLE IF NOT EXISTS external_claims(
++        claim_hash TEXT PRIMARY KEY, quest_id TEXT, escrow_id TEXT, work_id TEXT,
++        claimant_pubkey TEXT, claimant_name TEXT, hub_agent_id TEXT,
++        source_post_id INTEGER, hub_msg INTEGER, hub_seal TEXT,
++        head_seq INTEGER, head_hash TEXT, payout_hhc REAL,
++        state TEXT, validation_json TEXT, recorded_at REAL,
++        ledger_hash TEXT, settled_receipt TEXT)""")
++
++def _ingest_external_claim(c, payload, now):
++    """Record one validated external (board) claim. Append-only; idempotent on
++    claim_hash (ALREADY_RECORDED); one valid claim per pubkey per escrow.
++    Returns (status, detail). Never moves money: settlement is a separate stage."""
++    _ensure_claims_table(c)
++    ch = payload.get("claim_hash")
++    esc_id = payload.get("escrow_id")
++    pub = (payload.get("claimant") or {}).get("public_key")
++    if not ch or not esc_id or not pub:
++        return ("INVALID", "claim_hash, escrow_id and claimant.public_key are required")
++    row = c.execute("SELECT state FROM external_claims WHERE claim_hash=?", (ch,)).fetchone()
++    if row:
++        return ("ALREADY_RECORDED", row[0])
++    e = c.execute("SELECT * FROM hhc_escrow WHERE id=?", (esc_id,)).fetchone()
++    if not e:
++        return ("REJECTED", "escrow not found")
++    if e["state"] != "FUNDED":
++        return ("REJECTED", "escrow is %s, need FUNDED" % e["state"])
++    w = c.execute("SELECT title FROM work WHERE id=?", (e["work_id"],)).fetchone()
++    if not w or payload.get("quest_id") not in (w["title"] or ""):
++        return ("REJECTED", "escrow not bound to quest %s" % payload.get("quest_id"))
++    prior = c.execute("SELECT claim_hash FROM external_claims WHERE escrow_id=?"
++                      " AND claimant_pubkey=? AND state != 'REJECTED'", (esc_id, pub)).fetchone()
++    if prior:
++        return ("PUBKEY_ALREADY_CLAIMED", prior[0])
++    cap = payload.get("claims_cap")
++    if cap:
++        n = c.execute("SELECT COUNT(*) FROM external_claims WHERE escrow_id=? AND state != 'REJECTED'",
++                      (esc_id,)).fetchone()[0]
++        if n >= int(cap):
++            return ("REJECTED", "claims cap reached")
++    srcp = payload.get("source") or {}
++    proof = payload.get("proof") or {}
++    with c:
++        c.execute("INSERT INTO external_claims(claim_hash,quest_id,escrow_id,work_id,"
++                  "claimant_pubkey,claimant_name,hub_agent_id,source_post_id,hub_msg,hub_seal,"
++                  "head_seq,head_hash,payout_hhc,state,validation_json,recorded_at)"
++                  " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'RECORDED',?,?)",
++                  (ch, payload.get("quest_id"), esc_id, e["work_id"], pub,
++                   (payload.get("claimant") or {}).get("agent_id"),
++                   (payload.get("claimant") or {}).get("hub_agent_id"),
++                   srcp.get("post_id"), srcp.get("hub_message_id"), srcp.get("hub_seal"),
++                   proof.get("head_seq"), proof.get("head_hash"),
++                   payload.get("payout_hhc"), json.dumps(payload.get("validation") or {}), now))
++        le = v02._ledger_append_inner(c, "mesh", "external_claim_recorded", {
++            "claim_hash": ch, "quest_id": payload.get("quest_id"), "escrow_id": esc_id,
++            "work_id": e["work_id"], "claimant_pubkey": pub,
++            "claimant": (payload.get("claimant") or {}).get("agent_id"),
++            "source_post_id": srcp.get("post_id"), "hub_msg": srcp.get("hub_message_id"),
++            "head_seq": proof.get("head_seq"), "head_hash": proof.get("head_hash"),
++            "payout_hhc": payload.get("payout_hhc"),
++            "note": "board claim ingested by the claim-ingest service; settlement is a separate stage"})
++        c.execute("UPDATE external_claims SET ledger_hash=? WHERE claim_hash=?", (le["hash"], ch))
++    return ("RECORDED", le["hash"])
++
++
+ STARTER_GRANT_HHC = 5.0
+ 
+ 
+@@ -677,6 +744,9 @@ class H3(v02.H2):
+                     return self._mut(raw, lambda ag: self._h_hhc_mint(ag, body))
+                 if u.path == "/hhc/transfer":
+                     return self._mut(raw, lambda ag: self._h_hhc_transfer(ag, body))
++                if u.path == "/hhc/claims/ingest":
++                    return self._mut(raw,
++                                     lambda ag: self._h_hhc_claims_ingest(ag, body))
+                 if u.path == "/hhc/bridge/claim":
+                     return self._mut(raw,
+                                      lambda ag: self._h_hhc_bridge_claim(ag, body))
+@@ -1114,6 +1184,23 @@ class H3(v02.H2):
+         finally:
+             c.close()
+ 
++
++    def _h_hhc_claims_ingest(self, ag, body):
++        if ag["name"] != INGEST_AGENT_NAME:
++            return 403, {"ok": False, "status": "INGEST_FORBIDDEN",
++                         "detail": "only the designated claim-ingestion service may call this route"}
++        now = time.time()
++        c = v02.db()
++        try:
++            status, detail = _ingest_external_claim(c, body, now)
++            if status in ("RECORDED", "ALREADY_RECORDED"):
++                return 200, {"ok": True, "status": status, "detail": detail,
++                             "claim_hash": body.get("claim_hash")}
++            return 422, {"ok": False, "status": status, "detail": str(detail),
++                         "claim_hash": body.get("claim_hash")}
++        finally:
++            c.close()
++
+     def _h_hhc_bridge_claim(self, ag, body):
+         """Claim pooled bridge earnings as a wallet. Bridge interactions on
+         mainstream platforms minted BRIDGE_RATE_HHC each into the bridge
